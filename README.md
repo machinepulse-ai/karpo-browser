@@ -4,7 +4,7 @@ A browser for AI agents that splits the work in two: a fast decision model (**Sy
 page, one choice per step; your agent's model (**System 2**) plans, reads and answers.
 
 <p>
-  <a href="https://www.npmjs.com/package/@machinepulse_ai/karpo-browser"><img alt="npm version" src="https://img.shields.io/npm/v/@machinepulse_ai/karpo-browser.svg?style=for-the-badge&amp;labelColor=000000"></a>
+  <a href="https://www.npmjs.com/package/karpo-browser"><img alt="npm version" src="https://img.shields.io/npm/v/karpo-browser.svg?style=for-the-badge&amp;labelColor=000000"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg?style=for-the-badge&amp;labelColor=000000"></a>
   <img alt="Node.js 22.18 or later" src="https://img.shields.io/badge/node-%E2%89%A522.18-339933.svg?style=for-the-badge&amp;labelColor=000000&amp;logo=nodedotjs&amp;logoColor=white">
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-strict-3178C6.svg?style=for-the-badge&amp;labelColor=000000&amp;logo=typescript&amp;logoColor=white">
