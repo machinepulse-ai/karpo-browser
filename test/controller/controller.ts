@@ -49,6 +49,20 @@ const SHORT_ANSWER_CHARS = 600;
 const KEPT_ANSWER_CHARS = 240;
 /** Screenshots kept in the conversation, the latest ones. */
 const KEEP_SHOTS = 2;
+/**
+ * Compaction epoch boundaries for prefix-immutable history management: earlier messages remain byte-identical across
+ * turns (maximizing provider prompt/KV prefix cache hits) until either EPOCH_TURNS turns or EPOCH_CHARS weighted
+ * characters accumulate since the previous compaction. Keeping EPOCH_TURNS at 8 bounds in-flight screenshots per
+ * epoch while preserving byte-identical prefix hits on ~87.5% of turns.
+ */
+export const EPOCH_TURNS = 8;
+export const EPOCH_CHARS = 180_000;
+/**
+ * Token-equivalent character weight for an embedded image_url part in `historyChars` (~350-400 vision tokens at
+ * ~4 chars/token) instead of its 70,000-120,000 raw base64 characters, so screenshots do not trip EPOCH_CHARS and
+ * trigger per-turn compaction that invalidates provider prompt prefix caches.
+ */
+export const IMAGE_EQUIV_CHARS = 1_600;
 /** How long before a task's deadline its run is stopped and the answer asked for: time for one last turn. */
 const FINISH_MARGIN_MS = 45_000;
 /** The most values of an answer the page is scrolled to as the task finishes, so the page as seen shows them. */
@@ -482,6 +496,8 @@ class Controller {
   private readonly maxManual: number;
   /** The tools it may be offered, show and open as the options choose them. */
   private readonly specs: readonly ToolSpec[];
+  /** Memoized view of `specs` without manual tools, keeping the tools array reference stable across turns. */
+  private readonly handlessSpecs: readonly ToolSpec[];
   readonly runs: RunResult[] = [];
   manual = 0;
   actions = 0;
@@ -505,6 +521,7 @@ class Controller {
     this.options = options;
     this.maxManual = options.maxManualActions ?? DEFAULT_MAX_MANUAL;
     this.specs = tools.chosenSpecs(tools.TOOL_SPECS, options);
+    this.handlessSpecs = this.specs.filter((tool) => !tools.MANUAL_TOOLS.has(tool.name));
     this.read = normalized(task);
     this.holdMs = options.showHoldMs ?? (options.multiShow && !options.showEvidence ? SHOW_HOLD_MS : 0);
   }
@@ -513,7 +530,7 @@ class Controller {
   offered(): readonly ToolSpec[] {
     if (this.spent) return tools.FINISH_ONLY;
     const handless = this.handsClosed || this.handsHidden;
-    return handless ? this.specs.filter((tool) => !tools.MANUAL_TOOLS.has(tool.name)) : this.specs;
+    return handless ? this.handlessSpecs : this.specs;
   }
 
   /** The actions by hand are all used, and are no longer offered (hideSpentHands). */
@@ -901,11 +918,15 @@ export async function control(
   const maxTurns = options.maxTurns ?? DEFAULT_MAX_TURNS;
   /** The tools that, all gone through in a turn, have the next turn asked with the quick reasoning effort. */
   const quickTools = options.quickAfter === "mechanical" ? MECHANICAL_TOOLS : tools.MANUAL_TOOLS;
+  /** Explicit per-turn retention overrides disable epoch deferral so caller-specified counts apply immediately. */
+  const explicitRetention = options.keepFullAnswers !== undefined || options.keepShots !== undefined;
   const kept: Kept = {
     answers: options.keepFullAnswers,
     shots: options.keepShots,
     latestTurn: options.multiShow === true || options.keepFullAnswers !== undefined,
+    ...(explicitRetention ? {} : { epochTurns: EPOCH_TURNS, epochChars: EPOCH_CHARS }),
   };
+  let lastCompactedTurn = 0;
   let nudges = 0;
   let empties = 0;
   let lastWords = "";
@@ -971,7 +992,9 @@ export async function control(
     }
     routine = allRoutine;
     if (shot) messages.push({ role: "user", content: [{ type: "text", text: SHOT_CAPTION }, imagePart(shot)] });
-    trimHistory(messages, kept);
+    if (trimHistory(messages, { ...kept, turnsSinceCompact: turns - lastCompactedTurn })) {
+      lastCompactedTurn = turns;
+    }
     if (controller.spent && turns < maxTurns) messages.push({ role: "user", content: SPENT });
   }
   return lastWord(controller.spent ? "budget" : "turns", maxTurns);
@@ -992,19 +1015,52 @@ async function readStart(browser: ControllerBrowser, timing: { toolMs: number })
 /**
  * How many of the latest tool answers stay whole, and of the latest screenshots stay; left out, the defaults. With
  * `latestTurn`, the answers since the latest assistant message also stay whole however many they are: the model has
- * not read them yet.
+ * not read them yet. When `epochTurns` or `epochChars` is set, compaction runs only at epoch boundaries so earlier
+ * messages stay byte-identical for provider prompt prefix caching between boundaries.
  */
 export interface Kept {
   answers?: number | undefined;
   shots?: number | undefined;
   latestTurn?: boolean | undefined;
+  epochTurns?: number | undefined;
+  epochChars?: number | undefined;
+  turnsSinceCompact?: number | undefined;
 }
 
 /**
- * Keeps the conversation from growing with every page read: the latest tool answers stay whole and earlier long ones
- * keep their beginning, and only the latest screenshots stay. Messages are replaced, never changed in place.
+ * Approximate token-weighted character length of all message contents in a conversation, used for epoch compaction
+ * watermarks. Image parts are weighted by `IMAGE_EQUIV_CHARS` rather than raw base64 string length.
  */
-export function trimHistory(messages: unknown[], kept: Kept = {}): void {
+export function historyChars(messages: readonly unknown[]): number {
+  let total = 0;
+  for (const raw of messages) {
+    const message = raw as { content?: unknown };
+    if (typeof message.content === "string") total += message.content.length;
+    else if (Array.isArray(message.content)) {
+      for (const part of message.content) {
+        const piece = part as { type?: unknown; text?: unknown; image_url?: { url?: unknown } };
+        if (typeof piece.text === "string") total += piece.text.length;
+        else if (piece.type === "image_url" || typeof piece.image_url?.url === "string") total += IMAGE_EQUIV_CHARS;
+      }
+    }
+  }
+  return total;
+}
+
+/**
+ * Keeps the conversation from growing unboundedly while preserving provider KV/prompt prefix caches between epoch
+ * boundaries. When epoch watermarks (`epochTurns` / `epochChars`) are provided, messages stay strictly append-only
+ * until a boundary is crossed; returns true when compaction actually ran.
+ */
+export function trimHistory(messages: unknown[], kept: Kept = {}): boolean {
+  if (kept.epochTurns !== undefined || kept.epochChars !== undefined) {
+    const turnsReached =
+      kept.epochTurns !== undefined &&
+      kept.turnsSinceCompact !== undefined &&
+      kept.turnsSinceCompact >= kept.epochTurns;
+    const charsReached = kept.epochChars !== undefined && historyChars(messages) >= kept.epochChars;
+    if (!turnsReached && !charsReached) return false;
+  }
   const keepAnswers = kept.answers ?? KEEP_FULL_ANSWERS;
   const keepShots = kept.shots ?? KEEP_SHOTS;
   let answers = 0;
@@ -1025,6 +1081,7 @@ export function trimHistory(messages: unknown[], kept: Kept = {}): void {
       if (image && ++shots > keepShots) messages.splice(i, 1);
     }
   }
+  return true;
 }
 
 function safeArgs(call: ToolCall): Record<string, unknown> {

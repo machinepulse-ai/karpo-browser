@@ -2,7 +2,15 @@ import { describe, expect, it } from "vitest";
 import type { ComparedPage, ManualAction, RunControls, RunInput, RunResult, StepRecord } from "../../src/index.ts";
 import type { AskTurn, ChatModel, ToolSpec, Turn } from "./chat.ts";
 import type { ControllerBrowser, ToolEvent } from "./controller.ts";
-import { comparedLines, control, trimHistory } from "./controller.ts";
+import {
+  comparedLines,
+  control,
+  EPOCH_CHARS,
+  EPOCH_TURNS,
+  historyChars,
+  IMAGE_EQUIV_CHARS,
+  trimHistory,
+} from "./controller.ts";
 
 const MODEL: ChatModel = { model: "test-model" };
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff]);
@@ -1167,5 +1175,165 @@ describe("a compared page's lines", () => {
   it("gives the first lines without words to look for, or when no line holds them", () => {
     expect(comparedLines(lines, undefined, 3)).toEqual({ lines: ["a", "b", "c"], found: 0 });
     expect(comparedLines(lines, "rent", 3)).toEqual({ lines: ["a", "b", "c"], found: 0 });
+  });
+});
+
+describe("control prompt prefix cache immutability", () => {
+  it("keeps message and tool prefixes byte-identical across consecutive turns until an epoch boundary", async () => {
+    class LongPageBrowser extends FakeBrowser {
+      override async read(): Promise<{ url: string; title: string; lines: string[] }> {
+        return {
+          url: "https://site.test/",
+          title: "Site",
+          lines: Array.from({ length: 40 }, (_, i) => `${i + 1} text row ${i + 1} ${"a".repeat(30)}`),
+        };
+      }
+    }
+    const browser = new LongPageBrowser();
+    const turns: Turn[] = [
+      ...Array.from({ length: 12 }, () => calls(["read_page", {}])),
+      calls(["finish", { answer: "done" }]),
+    ];
+    const { ask, asked } = scripted(turns);
+    await control(browser, "Collect facts", { model: { ...MODEL, vision: true }, ask });
+    expect(asked).toHaveLength(13);
+
+    // Tool definitions stay byte-identical across every turn.
+    const toolJson0 = JSON.stringify(asked[0]!.tools);
+    for (let t = 1; t < asked.length; t++) {
+      expect(JSON.stringify(asked[t]!.tools)).toBe(toolJson0);
+    }
+
+    // Turns 1..EPOCH_TURNS (asked indices 0..EPOCH_TURNS-1): every prior message stays byte-identical (append-only prefix).
+    for (let t = 1; t < EPOCH_TURNS; t++) {
+      const prev = asked[t - 1]!.messages;
+      const currPrefix = asked[t]!.messages.slice(0, prev.length);
+      expect(JSON.stringify(currPrefix)).toBe(JSON.stringify(prev));
+    }
+
+    // After turn EPOCH_TURNS completes, compaction runs once before the next turn (asked[EPOCH_TURNS]).
+    const postCompactTools = toolTexts(asked[EPOCH_TURNS]!.messages);
+    expect(postCompactTools[0]).toContain("the rest is left out");
+    expect(postCompactTools.at(-1)).not.toContain("the rest is left out");
+
+    // Turns EPOCH_TURNS+1..13: strictly append-only prefix resumes after epoch compaction.
+    for (let t = EPOCH_TURNS + 1; t < asked.length; t++) {
+      const prev = asked[t - 1]!.messages;
+      const currPrefix = asked[t]!.messages.slice(0, prev.length);
+      expect(JSON.stringify(currPrefix)).toBe(JSON.stringify(prev));
+    }
+  });
+
+  it("weights 100KB base64 screenshots by token equivalent so prefix caching survives across full epochs", async () => {
+    /** 75,000 raw bytes encode to 100,000 base64 characters (~100,023 chars with the data:image/jpeg prefix). */
+    const LARGE_JPEG_BYTES = 75_000;
+    const LARGE_JPEG = new Uint8Array(LARGE_JPEG_BYTES).fill(0xab);
+    const TOTAL_ACTION_TURNS = EPOCH_TURNS + 5; // 13 action turns + finish = 14 turns spanning two epochs.
+
+    class HeavyShotBrowser extends FakeBrowser {
+      override async read(): Promise<{ url: string; title: string; lines: string[] }> {
+        return {
+          url: "https://site.test/page",
+          title: "Page",
+          lines: Array.from({ length: 30 }, (_, i) => `${i + 1} text line ${i + 1} ${"x".repeat(30)}`),
+        };
+      }
+      override async screenshot(): Promise<Uint8Array | undefined> {
+        return LARGE_JPEG;
+      }
+    }
+
+    const browser = new HeavyShotBrowser();
+    const turns: Turn[] = [
+      ...Array.from({ length: TOTAL_ACTION_TURNS }, (_, i) => calls(["open", { url: `https://site.test/p/${i + 1}` }])),
+      calls(["finish", { answer: "done" }]),
+    ];
+    const { ask, asked } = scripted(turns);
+    await control(browser, "Inspect pages", {
+      model: { ...MODEL, vision: true },
+      ask,
+      deadline: Date.now() + 600_000,
+    });
+    expect(asked).toHaveLength(TOTAL_ACTION_TURNS + 1);
+
+    const imageCount = (messages: readonly unknown[]): number =>
+      messages.filter(
+        (m) =>
+          Array.isArray((m as { content?: unknown }).content) &&
+          ((m as { content: unknown[] }).content as { type?: unknown }[]).some((p) => p.type === "image_url"),
+      ).length;
+    const rawImageChars = (messages: readonly unknown[]): number => {
+      let chars = 0;
+      for (const m of messages) {
+        const content = (m as { content?: unknown }).content;
+        if (!Array.isArray(content)) continue;
+        for (const p of content) {
+          const url = (p as { image_url?: { url?: unknown } }).image_url?.url;
+          if (typeof url === "string") chars += url.length;
+        }
+      }
+      return chars;
+    };
+
+    // Tool definitions stay byte-identical on every turn.
+    const toolJson0 = JSON.stringify(asked[0]!.tools);
+    for (let t = 1; t < asked.length; t++) {
+      expect(JSON.stringify(asked[t]!.tools)).toBe(toolJson0);
+    }
+
+    // Epoch 1 (Turns 1..EPOCH_TURNS, asked indices 0..EPOCH_TURNS-1): zero compaction, byte-identical prefixes
+    // even as >500,000 raw base64 chars accumulate across turns.
+    for (let t = 1; t < EPOCH_TURNS; t++) {
+      const prev = asked[t - 1]!.messages;
+      const curr = asked[t]!.messages;
+      expect(JSON.stringify(curr.slice(0, prev.length))).toBe(JSON.stringify(prev));
+      expect(imageCount(curr)).toBe(t);
+      expect(toolTexts(curr).every((text) => !text.includes("the rest is left out"))).toBe(true);
+    }
+
+    const preBoundaryMessages = asked[EPOCH_TURNS - 1]!.messages;
+    const rawCharsBeforeBoundary = rawImageChars(preBoundaryMessages);
+    expect(rawCharsBeforeBoundary).toBeGreaterThan(500_000);
+    expect(historyChars(preBoundaryMessages)).toBeLessThan(EPOCH_CHARS);
+    // Verify direct unit weighting: a single 100KB image counts as IMAGE_EQUIV_CHARS, not 100,000+.
+    const singleShot = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "shot" },
+          { type: "image_url", image_url: { url: `data:image/jpeg;base64,${"A".repeat(100_000)}` } },
+        ],
+      },
+    ];
+    expect(historyChars(singleShot)).toBe(4 + IMAGE_EQUIV_CHARS);
+
+    // Compaction runs cleanly once at the epoch boundary (after turn EPOCH_TURNS, visible on asked[EPOCH_TURNS]).
+    const postCompact = asked[EPOCH_TURNS]!.messages;
+    expect(imageCount(postCompact)).toBe(2);
+    expect(toolTexts(postCompact)[0]).toContain("the rest is left out");
+    expect(toolTexts(postCompact).at(-1)).not.toContain("the rest is left out");
+
+    // Epoch 2 (Turns EPOCH_TURNS+1..14): byte-identical prefixes resume across every turn with 100KB screenshots.
+    for (let t = EPOCH_TURNS + 1; t < asked.length; t++) {
+      const prev = asked[t - 1]!.messages;
+      const curr = asked[t]!.messages;
+      expect(JSON.stringify(curr.slice(0, prev.length))).toBe(JSON.stringify(prev));
+      expect(imageCount(curr)).toBe(2 + (t - EPOCH_TURNS));
+    }
+    expect(rawImageChars(asked.at(-1)!.messages)).toBeGreaterThan(500_000);
+  });
+
+  it("keeps tools stable across turns after manual actions are exhausted while refusing extra manual calls", async () => {
+    const browser = new FakeBrowser();
+    const { ask, asked } = scripted([
+      calls(["click", { element: 1 }]),
+      calls(["click", { element: 2 }]),
+      calls(["finish", { answer: "ok" }]),
+    ]);
+    await control(browser, "t", { model: MODEL, ask, maxManualActions: 1 });
+    expect(asked[1]!.tools).toBe(asked[0]!.tools);
+    expect(JSON.stringify(asked[1]!.tools)).toBe(JSON.stringify(asked[0]!.tools));
+    expect(browser.acted).toEqual([{ kind: "click", element: 1 }]);
+    expect(toolTexts(asked[2]!.messages)[1]).toContain("actions by hand of this task are used");
   });
 });
