@@ -43,10 +43,12 @@ export { CdpClosed, CdpError, CdpTimeout } from "./browser/cdp.ts";
 export type { LaunchOptions } from "./browser/chrome.ts";
 export type { Key, OpenedTab, Point, RefusalReason, SettleEnd, SettleRules, Shot, TabFrame } from "./browser/tab.ts";
 export { InputRefused, Tab } from "./browser/tab.ts";
+export type { SettleTimes, TimingsRecord } from "./browser/timings.ts";
 export { DONE as DONE_STEP } from "./contracts/actions.ts";
 export { isEnding } from "./contracts/endings.ts";
 export type { ModelLimits } from "./decider/models.ts";
 export { limitsOf, MODEL_LIMITS, UNKNOWN_MODEL_LIMITS } from "./decider/models.ts";
+export { OFFSCREEN_PART_MAX_TOKENS } from "./decider/pack.ts";
 export { imagePart } from "./decider/screenshot.ts";
 export { system1Of } from "./decider/system1.ts";
 export type {
@@ -58,12 +60,14 @@ export type {
   NoulAnswer,
   NoulQuestion,
   SystemOneAnswer,
+  SystemOneAttempt,
   SystemOneOptions,
   SystemOneQuestion,
   SystemOneQuestions,
   SystemOneRequest,
   SystemOneState,
   SystemOneStateItems,
+  SystemOneUsage,
   SystemOneValue,
 } from "./decider/systemone.ts";
 export { DecisionFailed, OPENROUTER_DECISIONS_URL, SystemOneDecider } from "./decider/systemone.ts";
@@ -71,7 +75,7 @@ export type { Profile } from "./profile.ts";
 export { DEFAULT_PROFILE } from "./profile.ts";
 export { isWeb } from "./reading/state.ts";
 export type { ReadingSettings } from "./reading/tree.ts";
-export type { CaptchaOutcome, RunInput, RunResult, RunStatus, StepRecord } from "./run/run.ts";
+export type { CaptchaOutcome, RunInput, RunResult, RunStatus, RunTimings, RunUsage, StepRecord } from "./run/run.ts";
 
 /**
  * How long a page opened by address is given to settle, unless the options say otherwise. Pages that keep loading ads

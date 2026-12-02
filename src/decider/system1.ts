@@ -43,6 +43,7 @@ export function system1Of(given: Decider | Partial<SystemOneOptions> | undefined
     ...(given?.attempts === undefined ? {} : { attempts: given.attempts }),
     attemptTimeoutMs: given?.attemptTimeoutMs ?? limits.attemptMs,
     ...(given?.imagesAsStateItems === undefined ? {} : { imagesAsStateItems: given.imagesAsStateItems }),
+    ...(given?.onAttempt === undefined ? {} : { onAttempt: given.onAttempt }),
   });
   return { decider, limits };
 }

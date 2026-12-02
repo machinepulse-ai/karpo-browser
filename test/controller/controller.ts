@@ -6,7 +6,7 @@
  */
 import type { ComparedPage, ManualAction, RunControls, RunInput, RunResult, StepRecord } from "../../src/index.ts";
 import { DONE_STEP, imagePart, isEnding } from "../../src/index.ts";
-import type { AskTurn, ChatModel, ToolCall, ToolSpec, Usage } from "./chat.ts";
+import type { AskTurn, ChatAttempt, ChatModel, ToolCall, ToolSpec, Usage } from "./chat.ts";
 import { httpTurns, pause } from "./chat.ts";
 import { evidenceText } from "./evidence.ts";
 import { normalized, statedValues, unseenNote, unseenValues } from "./grounding.ts";
@@ -112,11 +112,12 @@ function manualSpent(count: number): string {
   return `The ${count} actions by hand of this task are used: hand what is left to run_browser_agent.`;
 }
 
-/** Adds a turn's tokens to the task's. */
+/** Adds a turn's tokens and optional billed cost to the task's total. */
 function addUsage(total: Usage, turn: Usage): void {
   total.input += turn.input;
   total.output += turn.output;
   if (turn.cached !== undefined) total.cached = (total.cached ?? 0) + turn.cached;
+  if (turn.cost !== undefined) total.cost = (total.cost ?? 0) + turn.cost;
 }
 
 /** The time a task has used and has left before its answer is due, as each turn's results end. */
@@ -192,6 +193,8 @@ export interface ControlOptions {
   onTool?: ((event: ToolEvent) => void) | undefined;
   /** Hears each step of a run as it is decided. */
   onStep?: ((step: StepRecord) => void) | undefined;
+  /** Optional observer receiving per-attempt HTTP metadata for System 2 chat requests. */
+  onAttempt?: ((attempt: ChatAttempt) => void) | undefined;
   /** How a turn is asked; over HTTP, left out. */
   ask?: AskTurn | undefined;
   /**
@@ -294,6 +297,8 @@ export interface ControlResult {
   usage: Usage;
   /** Where the task's time went: waiting on the System 2 model's turns, and working its tools (runs among them). */
   timing: { modelMs: number; toolMs: number };
+  /** Per-attempt HTTP telemetry for System 2 turns (populated when using HTTP chat transport). */
+  attempts?: ChatAttempt[] | undefined;
 }
 
 /** Arguments a tool cannot use. */
@@ -822,7 +827,13 @@ export async function control(
   wholeFromZero("keepFullAnswers", options.keepFullAnswers);
   wholeFromZero("keepShots", options.keepShots);
   wholeFromZero("showHoldMs", options.showHoldMs);
-  const ask = options.ask ?? httpTurns();
+  const attempts: ChatAttempt[] = [];
+  const ask =
+    options.ask ??
+    httpTurns(fetch, (attempt) => {
+      attempts.push(attempt);
+      options.onAttempt?.(attempt);
+    });
   const started = Date.now();
   /** When the answer is due: the run is stopped and the last word asked for a margin before the deadline. */
   const due = options.deadline === undefined ? undefined : options.deadline - FINISH_MARGIN_MS;
@@ -874,6 +885,7 @@ export async function control(
     browserActions: controller.actions,
     usage,
     timing,
+    ...(attempts.length > 0 ? { attempts } : {}),
   });
   /** One last turn with finish alone, for the answer the task would otherwise end without. */
   const lastWord = async (end: ControlEnd, turns: number): Promise<ControlResult> => {

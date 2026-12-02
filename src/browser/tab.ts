@@ -10,6 +10,7 @@ import { CdpError, CdpTimeout } from "./cdp.ts";
 import { NATIVE_VALUE_TYPES, nativeValue } from "./native-value.ts";
 import type { SliderState, SliderTarget } from "./slider.ts";
 import { pressesFor, readSlider, SLIDER_STATE, sameSlider, shown, shownNumber, shows, sliderTarget } from "./slider.ts";
+import type { TimingsRecord } from "./timings.ts";
 
 /** A point in the page's viewport (CSS pixels), as input events take it. */
 export type Point = Offset;
@@ -577,6 +578,11 @@ export class Tab {
   /** The time a capture of the page took, for the browser's timings. */
   noteCapture(ms: number): void {
     this.connection.timings.captured(ms);
+  }
+
+  /** Current snapshot of this tab's connection timings, for per-run latency breakdowns. */
+  timingsRecord(): TimingsRecord {
+    return this.connection.timings.record();
   }
 
   /**

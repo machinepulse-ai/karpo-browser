@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { ChatAttempt } from "./chat.ts";
 import { ChatFailed, httpTurns, turnOf } from "./chat.ts";
 
 const ANSWER = {
@@ -86,5 +87,61 @@ describe("chat", () => {
       ChatFailed,
     );
     expect(calls).toBe(1);
+  });
+
+  it("records per-attempt HTTP metadata including requestId, provider, cachedTokens, cost, durationMs, and status", async () => {
+    let calls = 0;
+    const fake = (async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response("rate limited", { status: 429, headers: { "x-request-id": "s2-req-1" } });
+      }
+      return new Response(
+        JSON.stringify({
+          id: "gen-s2-2",
+          provider: "DeepSeek",
+          choices: [{ message: { role: "assistant", content: "Done." } }],
+          usage: {
+            prompt_tokens: 5000,
+            completion_tokens: 40,
+            prompt_tokens_details: { cached_tokens: 4000 },
+            cost: 0.0025,
+          },
+        }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+    const attempts: ChatAttempt[] = [];
+    const turn = await httpTurns(fake, (record) => attempts.push(record))(
+      { model: "deepseek/test", baseUrl: "https://x.test/v1", reasoning: "low" },
+      [{ role: "user", content: "hi" }],
+      [],
+    );
+    expect(turn.requestId).toBe("gen-s2-2");
+    expect(turn.provider).toBe("DeepSeek");
+    expect(turn.usage).toEqual({ input: 5000, output: 40, cached: 4000, cost: 0.0025 });
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).toMatchObject({
+      attempt: 1,
+      status: 429,
+      ok: false,
+      requestId: "s2-req-1",
+      model: "deepseek/test",
+      reasoning: "low",
+    });
+    expect(attempts[1]).toMatchObject({
+      attempt: 2,
+      status: 200,
+      ok: true,
+      requestId: "gen-s2-2",
+      provider: "DeepSeek",
+      model: "deepseek/test",
+      reasoning: "low",
+      inputTokens: 5000,
+      outputTokens: 40,
+      cachedTokens: 4000,
+      cost: 0.0025,
+    });
+    expect(attempts[1]!.durationMs).toBeGreaterThanOrEqual(0);
   });
 });

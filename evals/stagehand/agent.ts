@@ -24,7 +24,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { profileFor } from "../../src/decider/system1.ts";
-import type { AskContext, Decider, DecisionRequest, SystemOneAnswer } from "../../src/index.ts";
+import type { AskContext, Decider, DecisionRequest, SystemOneAnswer, SystemOneAttempt } from "../../src/index.ts";
 import { Browser, system1Of } from "../../src/index.ts";
 import {
   BENCHMARK_MODEL,
@@ -256,8 +256,7 @@ class CountedDecider implements Decider {
       this.ms.push(Date.now() - began);
       this.bytes.push(size);
       this.imageBytes.push(image);
-      const usage = (answer as { usage?: unknown }).usage;
-      if (usage !== undefined) this.usage.push(usage);
+      if (answer.usage !== undefined) this.usage.push(answer.usage);
       return answer;
     } catch (error) {
       if (!context.signal?.aborted) this.failures++;
@@ -297,9 +296,10 @@ async function main(): Promise<number> {
       `no System 2 key: set ${SYSTEM2_KEY_VARIABLE}, or ${SYSTEM2_BASE_URL_VARIABLE} to a server on this machine`,
     );
   }
+  const s1Attempts: SystemOneAttempt[] = [];
   let system1: ReturnType<typeof system1Of>;
   try {
-    system1 = system1Of(BENCHMARK_SYSTEM1);
+    system1 = system1Of({ ...BENCHMARK_SYSTEM1, onAttempt: (attempt) => s1Attempts.push(attempt) });
   } catch (error) {
     return refuse((error as Error).message);
   }
@@ -401,6 +401,10 @@ async function main(): Promise<number> {
     });
     const last = result.runs.at(-1);
     record.runs = result.runs.map(({ page: _page, ...rest }) => rest);
+    const cacheHitRate =
+      result.usage.input > 0 && result.usage.cached !== undefined
+        ? result.usage.cached / result.usage.input
+        : undefined;
     record.controller = {
       end: result.end,
       turns: result.turns,
@@ -408,6 +412,8 @@ async function main(): Promise<number> {
       browserActions: result.browserActions,
       usage: result.usage,
       timing: result.timing,
+      ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+      ...(result.attempts?.length ? { attempts: result.attempts } : {}),
     };
     report = {
       success: result.answered,
@@ -437,6 +443,7 @@ async function main(): Promise<number> {
     bytes: decider.bytes,
     imageBytes: decider.imageBytes,
     ...(decider.usage.length > 0 ? { usage: decider.usage } : {}),
+    ...(s1Attempts.length > 0 ? { attempts: s1Attempts } : {}),
   };
   record.report = report;
   if (input.records_dir) {

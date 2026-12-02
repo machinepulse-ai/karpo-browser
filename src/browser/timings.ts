@@ -37,6 +37,33 @@ export class Timings {
   }
 
   record(): TimingsRecord {
-    return { settles: Object.fromEntries(this.settles), captures: { ...this.captures } };
+    const settles: Record<string, SettleTimes> = {};
+    for (const [kind, times] of this.settles) {
+      settles[kind] = { count: times.count, ms: times.ms, ends: { ...times.ends } };
+    }
+    return { settles, captures: { ...this.captures } };
   }
+}
+
+/** Computes the incremental timings elapsed between two snapshots taken on the same browser connection. */
+export function diffTimings(before: TimingsRecord, after: TimingsRecord): TimingsRecord {
+  const settles: Record<string, SettleTimes> = {};
+  for (const [kind, cur] of Object.entries(after.settles)) {
+    const prev = before.settles[kind];
+    const count = cur.count - (prev?.count ?? 0);
+    if (count <= 0) continue;
+    const ends: Record<string, number> = {};
+    for (const [end, value] of Object.entries(cur.ends)) {
+      const delta = value - (prev?.ends[end] ?? 0);
+      if (delta > 0) ends[end] = delta;
+    }
+    settles[kind] = { count, ms: Math.max(0, cur.ms - (prev?.ms ?? 0)), ends };
+  }
+  return {
+    settles,
+    captures: {
+      count: Math.max(0, after.captures.count - before.captures.count),
+      ms: Math.max(0, after.captures.ms - before.captures.ms),
+    },
+  };
 }

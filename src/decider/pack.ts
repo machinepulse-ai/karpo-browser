@@ -22,6 +22,13 @@ import { elementOptions, fixedOptions, request, state, stepQuestion, stepQuestio
 import type { DecisionRequest } from "./systemone.ts";
 import type { Counter } from "./tokens.ts";
 
+/**
+ * Maximum tokens spent on a single offscreen part (`above` or `below`) when written whole, independent of a model's raw
+ * context window. Larger offscreen sections fall back to the trained summary format while preserving 100% of the
+ * viewport.
+ */
+export const OFFSCREEN_PART_MAX_TOKENS = 2_000;
+
 /** A step's request cannot be packed: what is always there and one option take more than the budget. */
 export class TooBig extends Error {
   readonly tokens: number;
@@ -54,6 +61,8 @@ export interface PackInput {
   /** The most options one question may have; 0 for no limit. */
   maxChoices: number;
   counter: Counter;
+  /** Optional per-side token cap for offscreen `above`/`below` parts; defaults to `OFFSCREEN_PART_MAX_TOKENS`. */
+  offscreenPartMaxTokens?: number | undefined;
 }
 
 /**
@@ -300,14 +309,15 @@ function packWhole(
   }
   const first = newest(input);
 
-  // ③ Above and below: whole, else a summary, else nothing.
+  // ③ Above and below: whole when within both the per-side offscreen cap and the overall budget, else a summary, else nothing.
+  const offscreenCap = input.offscreenPartMaxTokens ?? OFFSCREEN_PART_MAX_TOKENS;
   const selection: Fitting = { leftOut: new Set(), above: "whole", below: "whole" };
   for (const part of ["above", "below"] as const) {
     const pieces = inPart(tree, part).map((line) => piece(input, line, undefined));
     if (pieces.length === 0) continue;
     const wholeTokens = sum(pieces.map((each) => each.tokens));
     const wholeChoices = sum(pieces.map((each) => each.choices));
-    if (spent + wholeTokens <= input.budget && choices + wholeChoices <= room) {
+    if (wholeTokens <= offscreenCap && spent + wholeTokens <= input.budget && choices + wholeChoices <= room) {
       spent += wholeTokens;
       choices += wholeChoices;
       continue;

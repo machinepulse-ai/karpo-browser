@@ -7,6 +7,8 @@
 import { captureTab } from "../browser/capture.ts";
 import type { Pages } from "../browser/pages.ts";
 import type { Tab } from "../browser/tab.ts";
+import type { TimingsRecord } from "../browser/timings.ts";
+import { diffTimings } from "../browser/timings.ts";
 import * as actions from "../contracts/actions.ts";
 import { maskTexts } from "../contracts/capture.ts";
 import type { EndingKey } from "../contracts/endings.ts";
@@ -41,7 +43,7 @@ import {
   withFollowups,
 } from "../decider/request.ts";
 import { imagePart, imageTokens, SCREENSHOT_JPEG_QUALITY, SCREENSHOT_MAX_WIDTH_PX } from "../decider/screenshot.ts";
-import type { Decider, DecisionRequest, SystemOneQuestions } from "../decider/systemone.ts";
+import type { Decider, DecisionRequest, SystemOneAnswer, SystemOneQuestions } from "../decider/systemone.ts";
 import type { Counter } from "../decider/tokens.ts";
 import { estimate } from "../decider/tokens.ts";
 import type { Profile } from "../profile.ts";
@@ -198,6 +200,22 @@ export type RunStatus =
   | "interrupted"
   | "failed";
 
+/** Aggregated System 1 token and cost usage across all decision calls made in a run. */
+export interface RunUsage {
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens?: number | undefined;
+  cost?: number | undefined;
+}
+
+/** Breakdown of where a run's wall-clock time went. */
+export interface RunTimings {
+  totalMs: number;
+  deciderMs: number;
+  browser?: TimingsRecord | undefined;
+}
+
 /** How a run ended, and where. */
 export interface RunResult {
   /** `done`, an ending's status, or one the run ends on by itself (`looping`, `limit`, `interrupted`, `failed`). */
@@ -215,6 +233,10 @@ export interface RunResult {
   recent: string[];
   /** The page as the run last read it, one line an element, whole. */
   page: string[];
+  /** Aggregated System 1 usage across decision calls made during this run. */
+  usage?: RunUsage | undefined;
+  /** Per-run latency breakdown across wall-clock time, decision model calls, and browser settle/capture work. */
+  timings?: RunTimings | undefined;
 }
 
 /** Where BACK goes: an entry of the tab's history, or the page that opened the tab. */
@@ -309,6 +331,8 @@ class Run {
   /** The options withheld by page state: FILL n or SELECT n a follow-up found nothing for. */
   private readonly withheld = new Map<string, Set<string>>();
   private last: Reading | undefined;
+  private readonly usage: RunUsage = { calls: 0, inputTokens: 0, outputTokens: 0 };
+  private deciderMs = 0;
 
   constructor(pages: Pages, input: RunInput, options: RunOptions) {
     this.pages = pages;
@@ -332,6 +356,7 @@ class Run {
 
   /** The run's result. */
   async result(): Promise<RunResult> {
+    const timingsBefore = typeof this.tab.timingsRecord === "function" ? this.tab.timingsRecord() : undefined;
     let ended: Ended;
     try {
       ended = await this.steps();
@@ -342,17 +367,22 @@ class Run {
       else ended = failed(said(error));
     }
     await this.shotTaken();
+    const totalMs = Math.max(0, Date.now() - this.started);
+    const timingsAfter = typeof this.tab.timingsRecord === "function" ? this.tab.timingsRecord() : undefined;
+    const browserTimings = timingsBefore && timingsAfter ? diffTimings(timingsBefore, timingsAfter) : undefined;
     return {
       ...ended,
       url: this.last?.tree.url ?? "",
       title: this.last?.tree.title ?? "",
       steps: this.history.decisions,
-      seconds: (Date.now() - this.started) / MS_PER_SECOND,
+      seconds: totalMs / MS_PER_SECOND,
       actions: this.history.labels(),
       recent: this.history.latest(RESULT_ACTIONS).lines(undefined, this.texts),
       page: this.last
         ? writePage(this.last.tree, wholeSelection(), new Map(), this.options.profile.reading, this.texts).lines
         : [],
+      usage: { ...this.usage },
+      timings: { totalMs, deciderMs: this.deciderMs, ...(browserTimings ? { browser: browserTimings } : {}) },
     };
   }
 
@@ -642,10 +672,36 @@ class Run {
     const deadline = Math.min(Date.now() + DECISION_MS, this.deadline);
     const signal = this.options.signal;
     const context = { deadline, ...(image ? { image: image.part } : {}), ...(signal ? { signal } : {}) };
-    // A stop asked while the model was deciding ends the run as stopped, whether the call then answered or failed:
-    // its step is not carried out.
-    const answer = await this.options.decider.ask(asked, context).finally(() => this.stopIfAsked());
-    return answer;
+    const began = Date.now();
+    try {
+      // A stop asked while the model was deciding ends the run as stopped, whether the call then answered or failed:
+      // its step is not carried out.
+      const answer = await this.options.decider.ask(asked, context).finally(() => this.stopIfAsked());
+      this.recordDecision(answer, Date.now() - began);
+      return answer;
+    } catch (error) {
+      this.deciderMs += Date.now() - began;
+      throw error;
+    }
+  }
+
+  /** Accumulates System 1 latency and optional usage metrics reported on a decision answer. */
+  private recordDecision(answer: SystemOneAnswer, durationMs: number): void {
+    this.deciderMs += Math.max(0, durationMs);
+    this.usage.calls += 1;
+    const u = answer?.usage;
+    if (!u || typeof u !== "object") return;
+    const input = typeof u.prompt_tokens === "number" ? u.prompt_tokens : u.input_tokens;
+    const output = typeof u.completion_tokens === "number" ? u.completion_tokens : u.output_tokens;
+    const cached = typeof u.cached_tokens === "number" ? u.cached_tokens : u.prompt_tokens_details?.cached_tokens;
+    if (typeof input === "number" && Number.isFinite(input)) this.usage.inputTokens += input;
+    if (typeof output === "number" && Number.isFinite(output)) this.usage.outputTokens += output;
+    if (typeof cached === "number" && Number.isFinite(cached)) {
+      this.usage.cachedTokens = (this.usage.cachedTokens ?? 0) + cached;
+    }
+    if (typeof u.cost === "number" && Number.isFinite(u.cost)) {
+      this.usage.cost = (this.usage.cost ?? 0) + u.cost;
+    }
   }
 
   /**

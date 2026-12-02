@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Texts } from "../../src/contracts/texts.ts";
 import type { Packed, PackInput } from "../../src/decider/pack.ts";
-import { pack, packFinalists, TooBig } from "../../src/decider/pack.ts";
+import { OFFSCREEN_PART_MAX_TOKENS, pack, packFinalists, TooBig } from "../../src/decider/pack.ts";
 import type { PageSteps } from "../../src/decider/request.ts";
 import { LOOPING } from "../../src/decider/request.ts";
 import { estimate } from "../../src/decider/tokens.ts";
@@ -156,5 +156,73 @@ describe("packing a step's request", () => {
     expect(packing.groups.length).toBeGreaterThanOrEqual(2);
     expect(packing.groups.every((group) => group.tokens <= budget)).toBe(true);
     expect(packing.groups.reduce((total, group) => total + buttonLines(group), 0)).toBe(60);
+  });
+
+  it("caps large offscreen sections to summary while preserving 100% of viewport elements and text", () => {
+    const makeLargeTree = (viewportCount: number, aboveCount: number, belowCount: number): PageTree => {
+      const elements: Element[] = [];
+      const lines: TreeLine[] = [];
+      let nextNum = 2;
+      const addSection = (
+        part: "above" | "viewport" | "below",
+        regionRole: string,
+        regionName: string,
+        count: number,
+      ) => {
+        const regionIndex = lines.length;
+        lines.push({ line: { kind: "region", role: regionRole, name: regionName }, depth: 0, part, parent: undefined });
+        for (let i = 0; i < count; i++) {
+          const elIdx = elements.length;
+          const label = `${part} item ${i + 1} detailed product description and pricing option`;
+          elements.push({ ...button(nextNum++, label), part });
+          lines.push({ line: { kind: "element", element: elIdx }, depth: 1, part, parent: regionIndex });
+          if (part === "viewport" && i % 5 === 0) {
+            lines.push({ line: { kind: "text", text: `Viewport note ${i + 1}` }, depth: 1, part, parent: regionIndex });
+          }
+        }
+      };
+      addSection("above", "navigation", "Header menu", aboveCount);
+      addSection("viewport", "main", "Visible offers", viewportCount);
+      addSection("below", "region", "More listings", belowCount);
+      return {
+        url: "https://shop.test/catalog",
+        title: "Catalog",
+        scroll: { top: 800, maxTop: 8000 },
+        viewport: { x: 0, y: 0, w: 1280, h: 720 },
+        elements,
+        lines,
+        changing: new Set(),
+      };
+    };
+
+    const large = makeLargeTree(20, 120, 250);
+    // Simulate a 262k context window with no choice limit: uncapped packs all 390 elements (~20k tokens).
+    const uncapped = one(pack(input(large, 261_120, 0, { offscreenPartMaxTokens: Number.POSITIVE_INFINITY })));
+    const capped = one(pack(input(large, 261_120, 0)));
+
+    expect(uncapped.tokens).toBeGreaterThan(15_000);
+    expect(capped.tokens).toBeLessThan(3_500);
+    expect(capped.tokens).toBeLessThan(uncapped.tokens * 0.25);
+
+    // 100% of viewport interactive elements and viewport text are preserved intact.
+    const viewportElements = large.elements.filter((el) => el.part === "viewport");
+    for (const el of viewportElements) {
+      expect(capped.options).toContain(`CLICK ${el.number}`);
+      expect(capped.written.lines.some((line) => line.includes(`${el.number} button ${el.name.slice(0, 30)}`))).toBe(
+        true,
+      );
+    }
+    for (let i = 0; i < 20; i += 5) {
+      expect(capped.written.lines.some((line) => line.includes(`Viewport note ${i + 1}`))).toBe(true);
+    }
+    // Offscreen regions stay represented as summaries rather than dropped completely.
+    expect(capped.written.lines.some((line) => line.includes("Header menu"))).toBe(true);
+    expect(capped.written.lines.some((line) => line.includes("More listings"))).toBe(true);
+
+    // Small pages well below OFFSCREEN_PART_MAX_TOKENS keep offscreen parts written whole.
+    const small = makeLargeTree(4, 3, 3);
+    const smallPacked = one(pack(input(small, 261_120, 0)));
+    expect(OFFSCREEN_PART_MAX_TOKENS).toBe(2_000);
+    expect(smallPacked.written.lines.filter((line) => line.includes("below item")).length).toBe(3);
   });
 });
