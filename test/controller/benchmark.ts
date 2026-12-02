@@ -56,7 +56,6 @@ export function benchmarkControlOptions(started: number, now: Date): Omit<Contro
     deadline: started + BENCHMARK_DEADLINE_S * MS_PER_SECOND,
     maxTurns: BENCHMARK_MAX_TURNS,
     quickReasoning: "low",
-    quickAfter: "mechanical",
     multiShow: true,
     openFullPage: true,
     startPageInTask: true,

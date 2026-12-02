@@ -27,7 +27,6 @@ describe("the benchmark configuration", () => {
       deadline: STARTED + 450_000,
       maxTurns: 48,
       quickReasoning: "low",
-      quickAfter: "mechanical",
       multiShow: true,
       openFullPage: true,
       startPageInTask: true,
