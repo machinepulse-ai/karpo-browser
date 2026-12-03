@@ -1,6 +1,16 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.1
+
+- System 1 bounds offscreen DOM sections (`above` and `below`) to `OFFSCREEN_PART_MAX_TOKENS` (2,000 tokens per side)
+  with summary fallback while keeping all viewport elements and viewport text intact.
+- Additive read-only telemetry: typed `SystemOneUsage`, `SystemOneAttempt`, and `onAttempt` hooks in `SystemOneDecider`
+  and the controller chat client, defensive copies and incremental timing diffs on `Timings`, and optional `usage`
+  (`RunUsage`) and `timings` (`RunTimings`) aggregates on `RunResult`.
+- The controller (`test/controller`) preserves provider prompt prefix caching through epoch-based history compaction,
+  vision-token-equivalent weighting for embedded screenshots, and a stable tool definition list across turns.
+
+## 0.1.0
 
 The first public release.
 

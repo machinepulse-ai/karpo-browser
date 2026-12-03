@@ -1,7 +1,7 @@
 {
   "name": "karpo-browser",
   "description": "A browser for AI agents: a decision model (System 1) does the steps on the page, your agent (System 2) plans, reads and answers.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": { "name": "Karpo" },
   "skills": ["./skills/karpo-browser"],
   "mcpServers": {

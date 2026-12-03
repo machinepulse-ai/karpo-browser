@@ -1,6 +1,6 @@
 {
   "name": "karpo-browser",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A browser for AI agents: a decision model (System 1) does the steps on the page, your agent (System 2) plans, reads and answers",
   "license": "Apache-2.0",
   "repository": "github:machinepulse-ai/karpo-browser",
