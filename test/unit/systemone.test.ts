@@ -195,4 +195,23 @@ describe("the System One client", () => {
     });
     expect(attempts[1]!.durationMs).toBeGreaterThanOrEqual(0);
   });
+
+  it("isolates throwing onAttempt callbacks without altering decision results or retries", async () => {
+    const busy = await endpoint([503, 200]);
+    const seen: SystemOneAttempt[] = [];
+    const decider = new SystemOneDecider({
+      url: busy.url,
+      model: "m",
+      onAttempt: (record) => {
+        seen.push(record);
+        throw new Error("observer failure");
+      },
+    });
+    const answer = await decider.ask(REQUEST, { deadline: Date.now() + 5_000 });
+    expect(answer).toEqual({ answers: { step: { choice: "WAIT" } } });
+    expect(busy.bodies).toHaveLength(2);
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toMatchObject({ attempt: 1, status: 503, ok: false });
+    expect(seen[1]).toMatchObject({ attempt: 2, status: 200, ok: true });
+  });
 });

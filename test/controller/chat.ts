@@ -219,6 +219,14 @@ function headerValue(headers: Headers, names: readonly string[]): string | undef
   return undefined;
 }
 
+function notifyAttempt(onAttempt: ((attempt: ChatAttempt) => void) | undefined, record: ChatAttempt): void {
+  try {
+    onAttempt?.(record);
+  } catch {
+    // Telemetry observers are best-effort and must not alter turn results or retries.
+  }
+}
+
 /** Asks one turn over HTTP; `fetchImpl` stands in for `fetch` in tests and `onAttempt` observes each HTTP attempt. */
 export function httpTurns(fetchImpl: typeof fetch = fetch, onAttempt?: (attempt: ChatAttempt) => void): AskTurn {
   return async (model, messages, tools, signal) => {
@@ -266,7 +274,7 @@ export function httpTurns(fetchImpl: typeof fetch = fetch, onAttempt?: (attempt:
           const turn = turnOf(JSON.parse(text));
           const requestId = turn.requestId ?? headerRequestId;
           const provider = turn.provider ?? headerProvider;
-          onAttempt?.({
+          notifyAttempt(onAttempt, {
             attempt,
             status,
             ok: true,
@@ -283,7 +291,7 @@ export function httpTurns(fetchImpl: typeof fetch = fetch, onAttempt?: (attempt:
           return turn;
         }
         last = `status ${response.status}: ${text.slice(0, REFUSAL_CHARS)}`;
-        onAttempt?.({
+        notifyAttempt(onAttempt, {
           attempt,
           status,
           ok: false,
@@ -298,7 +306,7 @@ export function httpTurns(fetchImpl: typeof fetch = fetch, onAttempt?: (attempt:
       } catch (error) {
         const durationMs = Date.now() - started;
         const message = error instanceof Error ? error.message : String(error);
-        onAttempt?.({
+        notifyAttempt(onAttempt, {
           attempt,
           status,
           ok: false,

@@ -144,4 +144,41 @@ describe("chat", () => {
     });
     expect(attempts[1]!.durationMs).toBeGreaterThanOrEqual(0);
   });
+
+  it("isolates throwing onAttempt callbacks across retries, 200 turns, and non-retriable 4xx refusals", async () => {
+    let calls = 0;
+    const retryThenOk = (async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("network reset");
+      if (calls === 2) return new Response("busy", { status: 503 });
+      return new Response(JSON.stringify(ANSWER), { status: 200 });
+    }) as unknown as typeof fetch;
+    const retrySeen: ChatAttempt[] = [];
+    const turn = await httpTurns(retryThenOk, (record) => {
+      retrySeen.push(record);
+      throw new Error("observer failure");
+    })({ model: "m", baseUrl: "https://x.test/v1" }, [{ role: "user", content: "hi" }], []);
+    expect(turn.calls[0]?.name).toBe("read_page");
+    expect(calls).toBe(3);
+    expect(retrySeen).toHaveLength(3);
+    expect(retrySeen[0]).toMatchObject({ attempt: 1, ok: false, error: "network reset" });
+    expect(retrySeen[1]).toMatchObject({ attempt: 2, status: 503, ok: false });
+    expect(retrySeen[2]).toMatchObject({ attempt: 3, status: 200, ok: true });
+
+    let refusalCalls = 0;
+    const refusal = (async () => {
+      refusalCalls += 1;
+      return new Response("bad request", { status: 400 });
+    }) as unknown as typeof fetch;
+    const refusalSeen: ChatAttempt[] = [];
+    await expect(
+      httpTurns(refusal, (record) => {
+        refusalSeen.push(record);
+        throw new Error("observer failure");
+      })({ model: "m", baseUrl: "https://x.test/v1" }, [], []),
+    ).rejects.toBeInstanceOf(ChatFailed);
+    expect(refusalCalls).toBe(1);
+    expect(refusalSeen).toHaveLength(1);
+    expect(refusalSeen[0]).toMatchObject({ attempt: 1, status: 400, ok: false });
+  });
 });

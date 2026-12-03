@@ -343,32 +343,37 @@ export class SystemOneDecider implements Decider {
       this.emitAttempt({ attempt, status: response.status, ok: false, durationMs, ...metaOf(response), error: reason });
       return { reason, lost: false };
     }
+    let answer: unknown;
     try {
-      const answer: unknown = JSON.parse(text);
-      const answers =
-        typeof answer === "object" && answer !== null ? (answer as { answers?: unknown }).answers : undefined;
-      if (typeof answers === "object" && answers !== null) {
-        this.emitAttempt({ attempt, status: response.status, ok: true, durationMs, ...metaOf(response, answer) });
-        return { answer: answer as SystemOneAnswer };
-      }
-      const reason = "the answer holds no answers";
-      this.emitAttempt({
-        attempt,
-        status: response.status,
-        ok: false,
-        durationMs,
-        ...metaOf(response, answer),
-        error: reason,
-      });
-      return { reason, lost: false };
+      answer = JSON.parse(text);
     } catch {
       const reason = "the answer is not JSON";
       this.emitAttempt({ attempt, status: response.status, ok: false, durationMs, ...metaOf(response), error: reason });
       return { reason, lost: false };
     }
+    const answers =
+      typeof answer === "object" && answer !== null ? (answer as { answers?: unknown }).answers : undefined;
+    if (typeof answers === "object" && answers !== null) {
+      this.emitAttempt({ attempt, status: response.status, ok: true, durationMs, ...metaOf(response, answer) });
+      return { answer: answer as SystemOneAnswer };
+    }
+    const reason = "the answer holds no answers";
+    this.emitAttempt({
+      attempt,
+      status: response.status,
+      ok: false,
+      durationMs,
+      ...metaOf(response, answer),
+      error: reason,
+    });
+    return { reason, lost: false };
   }
 
   private emitAttempt(record: SystemOneAttempt): void {
-    this.options.onAttempt?.(record);
+    try {
+      this.options.onAttempt?.(record);
+    } catch {
+      // Telemetry observers are best-effort and must not affect decision results or retries.
+    }
   }
 }
