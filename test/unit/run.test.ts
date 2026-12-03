@@ -345,3 +345,41 @@ describe("a run on a page whose verification challenge the browser solves itself
     );
   });
 });
+
+describe("run usage and timings observability", () => {
+  it("aggregates System 1 usage and per-run timings onto RunResult", async () => {
+    const tab = new FakeTab(events(false));
+    const base = scripted(attending);
+    let callNum = 0;
+    const decider: Decider = {
+      ask: async (request, context) => {
+        callNum += 1;
+        const answer = await base.ask(request, context);
+        return {
+          ...answer,
+          usage: {
+            prompt_tokens: 1000 * callNum,
+            completion_tokens: 10 * callNum,
+            cached_tokens: 200 * callNum,
+            cost: 0.001 * callNum,
+          },
+        };
+      },
+    };
+    const res = await run(
+      pagesOf(tab),
+      { goal: "Find where the Discovery Walk meets" },
+      { profile: DEFAULT_PROFILE, decider, screenshot: "none" },
+    );
+    expect(res.status).toBe("done");
+    expect(res.usage).toEqual({
+      calls: 2,
+      inputTokens: 3000,
+      outputTokens: 30,
+      cachedTokens: 600,
+      cost: 0.003,
+    });
+    expect(res.timings?.totalMs).toBeGreaterThanOrEqual(0);
+    expect(res.timings?.deciderMs).toBeGreaterThanOrEqual(0);
+  });
+});

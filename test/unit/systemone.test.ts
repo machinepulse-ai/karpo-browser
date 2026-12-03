@@ -2,7 +2,7 @@ import type { IncomingHttpHeaders, Server } from "node:http";
 import { createServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { limitsOf } from "../../src/decider/models.ts";
-import type { DecisionRequest } from "../../src/decider/systemone.ts";
+import type { DecisionRequest, SystemOneAttempt } from "../../src/decider/systemone.ts";
 import {
   addressShown,
   DecisionFailed,
@@ -138,5 +138,80 @@ describe("the System One client", () => {
     await new SystemOneDecider({ url, model }).ask(REQUEST, { deadline: Date.now() + 60_000 });
     expect(timeout).toHaveBeenCalledWith(limitsOf(model).attemptMs);
     timeout.mockRestore();
+  });
+
+  it("records structured per-attempt HTTP metadata and exposes typed usage on SystemOneAnswer", async () => {
+    let calls = 0;
+    server = createServer((request, response) => {
+      request.resume();
+      calls += 1;
+      response.setHeader("x-request-id", `req-${calls}`);
+      response.setHeader("x-provider", "provider-header");
+      if (calls === 1) {
+        response.statusCode = 503;
+        response.end(JSON.stringify({ error: "overloaded" }));
+        return;
+      }
+      response.statusCode = 200;
+      response.end(
+        JSON.stringify({
+          id: "gen-2",
+          provider: "provider-body",
+          answers: { step: { choice: "WAIT" } },
+          usage: { prompt_tokens: 4200, completion_tokens: 12, cached_tokens: 0, cost: 0.000336 },
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => server?.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const attempts: SystemOneAttempt[] = [];
+    const decider = new SystemOneDecider({
+      url: `http://127.0.0.1:${port}${SYSTEMONE_PATH}`,
+      model: "karpo-decision-27b-act",
+      onAttempt: (record) => attempts.push(record),
+    });
+    const answer = await decider.ask(REQUEST, { deadline: Date.now() + 5_000 });
+    expect(answer.usage?.prompt_tokens).toBe(4200);
+    expect(answer.usage?.cost).toBe(0.000336);
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).toMatchObject({
+      attempt: 1,
+      status: 503,
+      ok: false,
+      requestId: "req-1",
+      provider: "provider-header",
+      error: "status 503",
+    });
+    expect(attempts[1]).toMatchObject({
+      attempt: 2,
+      status: 200,
+      ok: true,
+      requestId: "gen-2",
+      provider: "provider-body",
+      inputTokens: 4200,
+      outputTokens: 12,
+      cachedTokens: 0,
+      cost: 0.000336,
+    });
+    expect(attempts[1]!.durationMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("isolates throwing onAttempt callbacks without altering decision results or retries", async () => {
+    const busy = await endpoint([503, 200]);
+    const seen: SystemOneAttempt[] = [];
+    const decider = new SystemOneDecider({
+      url: busy.url,
+      model: "m",
+      onAttempt: (record) => {
+        seen.push(record);
+        throw new Error("observer failure");
+      },
+    });
+    const answer = await decider.ask(REQUEST, { deadline: Date.now() + 5_000 });
+    expect(answer).toEqual({ answers: { step: { choice: "WAIT" } } });
+    expect(busy.bodies).toHaveLength(2);
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toMatchObject({ attempt: 1, status: 503, ok: false });
+    expect(seen[1]).toMatchObject({ attempt: 2, status: 200, ok: true });
   });
 });

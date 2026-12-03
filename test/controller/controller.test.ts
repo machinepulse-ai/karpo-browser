@@ -1,6 +1,7 @@
+import { createServer } from "node:http";
 import { describe, expect, it } from "vitest";
 import type { ComparedPage, ManualAction, RunControls, RunInput, RunResult, StepRecord } from "../../src/index.ts";
-import type { AskTurn, ChatModel, ToolSpec, Turn } from "./chat.ts";
+import type { AskTurn, ChatAttempt, ChatModel, ToolSpec, Turn } from "./chat.ts";
 import type { ControllerBrowser, ToolEvent } from "./controller.ts";
 import {
   comparedLines,
@@ -1335,5 +1336,65 @@ describe("control prompt prefix cache immutability", () => {
     expect(JSON.stringify(asked[1]!.tools)).toBe(JSON.stringify(asked[0]!.tools));
     expect(browser.acted).toEqual([{ kind: "click", element: 1 }]);
     expect(toolTexts(asked[2]!.messages)[1]).toContain("actions by hand of this task are used");
+  });
+});
+
+describe("control HTTP telemetry and cost tracking", () => {
+  it("collects per-attempt HTTP metadata and cost on ControlResult when using HTTP chat transport", async () => {
+    const server = createServer((req, res) => {
+      req.resume();
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          id: "gen-ctrl-1",
+          provider: "TestProvider",
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  {
+                    id: "tc1",
+                    type: "function",
+                    function: { name: "finish", arguments: JSON.stringify({ answer: "Done" }) },
+                  },
+                ],
+              },
+            },
+          ],
+          usage: {
+            prompt_tokens: 1200,
+            completion_tokens: 25,
+            prompt_tokens_details: { cached_tokens: 900 },
+            cost: 0.0012,
+          },
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const observed: ChatAttempt[] = [];
+    try {
+      const done = await control(new FakeBrowser(), "Finish immediately", {
+        model: { model: "test-model", baseUrl: `http://127.0.0.1:${port}`, apiKey: "local-test" },
+        onAttempt: (attempt) => observed.push(attempt),
+      });
+      expect(done.answered).toBe(true);
+      expect(done.usage).toEqual({ input: 1200, output: 25, cached: 900, cost: 0.0012 });
+      expect(done.attempts).toHaveLength(1);
+      expect(observed).toHaveLength(1);
+      expect(done.attempts?.[0]).toMatchObject({
+        attempt: 1,
+        status: 200,
+        ok: true,
+        requestId: "gen-ctrl-1",
+        provider: "TestProvider",
+        cachedTokens: 900,
+        cost: 0.0012,
+      });
+    } finally {
+      server.close();
+    }
   });
 });

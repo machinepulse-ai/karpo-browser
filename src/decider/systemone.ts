@@ -80,9 +80,42 @@ export interface NoulAnswer {
   noul: number;
 }
 
-/** A decision model's answer: each question's, by its name. */
+/** Token and billing usage returned by a System One endpoint, when reported. */
+export interface SystemOneUsage {
+  prompt_tokens?: number | undefined;
+  completion_tokens?: number | undefined;
+  total_tokens?: number | undefined;
+  input_tokens?: number | undefined;
+  output_tokens?: number | undefined;
+  cached_tokens?: number | undefined;
+  prompt_tokens_details?: { cached_tokens?: number | undefined; [key: string]: unknown } | undefined;
+  cost?: number | undefined;
+  [key: string]: unknown;
+}
+
+/** A decision model's answer: each question's, by its name, plus optional server-reported usage/metadata. */
 export interface SystemOneAnswer {
   answers: Record<string, ChoiceAnswer | NoulAnswer>;
+  usage?: SystemOneUsage | undefined;
+  id?: string | undefined;
+  provider?: string | undefined;
+}
+
+/** Per-attempt HTTP metadata recorded for every System One decision request attempt. */
+export interface SystemOneAttempt {
+  /** 1-based attempt number within the request. */
+  attempt: number;
+  /** HTTP status code when a response was received; undefined on network/timeout abort. */
+  status: number | undefined;
+  ok: boolean;
+  durationMs: number;
+  requestId?: string | undefined;
+  provider?: string | undefined;
+  inputTokens?: number | undefined;
+  outputTokens?: number | undefined;
+  cachedTokens?: number | undefined;
+  cost?: number | undefined;
+  error?: string | undefined;
 }
 
 /** A decision request: the state the questions are about, and the questions. */
@@ -126,6 +159,8 @@ export interface SystemOneOptions {
    * otherwise.
    */
   imagesAsStateItems?: boolean | undefined;
+  /** Optional observer receiving structured telemetry for each HTTP attempt (including retries). */
+  onAttempt?: ((attempt: SystemOneAttempt) => void) | undefined;
 }
 
 /** Whether the endpoint at `url` reads images as state items: OpenRouter's host does, an unparsable address not. */
@@ -168,6 +203,60 @@ function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
+/** Response header names carrying upstream request or provider identifiers. */
+const REQUEST_ID_HEADERS = [
+  "x-request-id",
+  "openrouter-generation-id",
+  "x-correlation-id",
+  "x-amzn-requestid",
+  "cf-ray",
+];
+const PROVIDER_HEADERS = ["x-provider", "x-router-provider"];
+
+function firstHeader(headers: Headers, names: readonly string[]): string | undefined {
+  for (const name of names) {
+    const value = headers.get(name)?.trim();
+    if (value) return value;
+  }
+  return undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+/** Extracts token usage, billing cost, requestId, and provider metadata from a parsed System One response. */
+function metaOf(
+  response: Response,
+  parsed?: unknown,
+): Pick<SystemOneAttempt, "requestId" | "provider" | "inputTokens" | "outputTokens" | "cachedTokens" | "cost"> {
+  const obj = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : undefined;
+  const usage =
+    obj && typeof obj.usage === "object" && obj.usage !== null ? (obj.usage as Record<string, unknown>) : undefined;
+  const details =
+    usage && typeof usage.prompt_tokens_details === "object" && usage.prompt_tokens_details !== null
+      ? (usage.prompt_tokens_details as Record<string, unknown>)
+      : undefined;
+  const requestId = asString(obj?.id) ?? asString(obj?.request_id) ?? firstHeader(response.headers, REQUEST_ID_HEADERS);
+  const provider = asString(obj?.provider) ?? firstHeader(response.headers, PROVIDER_HEADERS);
+  const inputTokens = asNumber(usage?.prompt_tokens) ?? asNumber(usage?.input_tokens);
+  const outputTokens = asNumber(usage?.completion_tokens) ?? asNumber(usage?.output_tokens);
+  const cachedTokens = asNumber(usage?.cached_tokens) ?? asNumber(details?.cached_tokens);
+  const cost = asNumber(usage?.cost) ?? asNumber(obj?.cost);
+  return {
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+    ...(cost !== undefined ? { cost } : {}),
+  };
+}
+
 /** A decision model behind a System One endpoint. */
 export class SystemOneDecider implements Decider {
   private readonly options: SystemOneOptions;
@@ -196,7 +285,11 @@ export class SystemOneDecider implements Decider {
       const timeout = AbortSignal.timeout(
         Math.min(left, this.options.attemptTimeoutMs ?? limitsOf(this.options.model).attemptMs),
       );
-      const outcome = await this.post(body, context.signal ? AbortSignal.any([context.signal, timeout]) : timeout);
+      const outcome = await this.post(
+        body,
+        context.signal ? AbortSignal.any([context.signal, timeout]) : timeout,
+        attempt + 1,
+      );
       if ("answer" in outcome) return outcome.answer;
       reason = outcome.reason;
       if (!outcome.lost || context.signal?.aborted) break;
@@ -212,7 +305,9 @@ export class SystemOneDecider implements Decider {
   private async post(
     body: string,
     signal: AbortSignal,
+    attempt: number,
   ): Promise<{ answer: SystemOneAnswer } | { reason: string; lost: boolean }> {
+    const started = Date.now();
     let response: Response;
     let text: string;
     try {
@@ -227,20 +322,58 @@ export class SystemOneDecider implements Decider {
       });
       text = await response.text();
     } catch (error) {
-      return { reason: saidBy(error), lost: true };
+      const reason = saidBy(error);
+      this.emitAttempt({
+        attempt,
+        status: undefined,
+        ok: false,
+        durationMs: Date.now() - started,
+        error: reason.replaceAll(this.options.url, addressShown(this.options.url)),
+      });
+      return { reason, lost: true };
     }
+    const durationMs = Date.now() - started;
     if (response.status === TOO_MANY_REQUESTS || response.status >= 500) {
-      return { reason: `status ${response.status}`, lost: true };
+      const reason = `status ${response.status}`;
+      this.emitAttempt({ attempt, status: response.status, ok: false, durationMs, ...metaOf(response), error: reason });
+      return { reason, lost: true };
     }
-    if (!response.ok) return { reason: `status ${response.status}: ${text.slice(0, REFUSAL_CHARS)}`, lost: false };
+    if (!response.ok) {
+      const reason = `status ${response.status}: ${text.slice(0, REFUSAL_CHARS)}`;
+      this.emitAttempt({ attempt, status: response.status, ok: false, durationMs, ...metaOf(response), error: reason });
+      return { reason, lost: false };
+    }
+    let answer: unknown;
     try {
-      const answer: unknown = JSON.parse(text);
-      const answers =
-        typeof answer === "object" && answer !== null ? (answer as { answers?: unknown }).answers : undefined;
-      if (typeof answers === "object" && answers !== null) return { answer: answer as SystemOneAnswer };
-      return { reason: "the answer holds no answers", lost: false };
+      answer = JSON.parse(text);
     } catch {
-      return { reason: "the answer is not JSON", lost: false };
+      const reason = "the answer is not JSON";
+      this.emitAttempt({ attempt, status: response.status, ok: false, durationMs, ...metaOf(response), error: reason });
+      return { reason, lost: false };
+    }
+    const answers =
+      typeof answer === "object" && answer !== null ? (answer as { answers?: unknown }).answers : undefined;
+    if (typeof answers === "object" && answers !== null) {
+      this.emitAttempt({ attempt, status: response.status, ok: true, durationMs, ...metaOf(response, answer) });
+      return { answer: answer as SystemOneAnswer };
+    }
+    const reason = "the answer holds no answers";
+    this.emitAttempt({
+      attempt,
+      status: response.status,
+      ok: false,
+      durationMs,
+      ...metaOf(response, answer),
+      error: reason,
+    });
+    return { reason, lost: false };
+  }
+
+  private emitAttempt(record: SystemOneAttempt): void {
+    try {
+      this.options.onAttempt?.(record);
+    } catch {
+      // Telemetry observers are best-effort and must not affect decision results or retries.
     }
   }
 }

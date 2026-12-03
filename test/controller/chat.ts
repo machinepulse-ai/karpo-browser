@@ -59,6 +59,16 @@ export interface ToolCall {
   arguments: string;
 }
 
+/** Response header names carrying upstream request or provider identifiers. */
+const REQUEST_ID_HEADERS = [
+  "x-request-id",
+  "openrouter-generation-id",
+  "x-correlation-id",
+  "x-amzn-requestid",
+  "cf-ray",
+];
+const PROVIDER_HEADERS = ["x-provider", "x-router-provider"];
+
 /** Tokens a turn took, as the provider counted them. */
 export interface Usage {
   input: number;
@@ -66,6 +76,8 @@ export interface Usage {
   output: number;
   /** Input tokens the provider served from its cache (billed at its lower rate), when it says. */
   cached?: number;
+  /** Billed USD cost reported by the provider/gateway (e.g. OpenRouter `usage.cost`), when present. */
+  cost?: number;
 }
 
 /**
@@ -82,7 +94,30 @@ export function chatUsage(usage: Record<string, unknown> | undefined): Usage {
   const details = usage?.prompt_tokens_details;
   const cached =
     typeof details === "object" && details !== null ? (details as Record<string, unknown>).cached_tokens : undefined;
-  return { input, output, ...(typeof cached === "number" ? { cached } : {}) };
+  const cost = typeof usage?.cost === "number" && Number.isFinite(usage.cost) ? usage.cost : undefined;
+  return {
+    input,
+    output,
+    ...(typeof cached === "number" ? { cached } : {}),
+    ...(cost !== undefined ? { cost } : {}),
+  };
+}
+
+/** Per-attempt HTTP metadata recorded for every System 2 chat completions request attempt. */
+export interface ChatAttempt {
+  attempt: number;
+  status: number | undefined;
+  ok: boolean;
+  durationMs: number;
+  model: string;
+  reasoning?: ChatModel["reasoning"];
+  requestId?: string | undefined;
+  provider?: string | undefined;
+  inputTokens?: number | undefined;
+  outputTokens?: number | undefined;
+  cachedTokens?: number | undefined;
+  cost?: number | undefined;
+  error?: string | undefined;
 }
 
 /** One turn's answer: the message as it goes back into the history, its words and its tool calls. */
@@ -91,6 +126,8 @@ export interface Turn {
   text: string;
   calls: ToolCall[];
   usage: Usage;
+  requestId?: string | undefined;
+  provider?: string | undefined;
 }
 
 /** No turn could be had: refused, or lost on every attempt. */
@@ -134,19 +171,28 @@ function callsOf(toolCalls: unknown): ToolCall[] {
 
 /** The turn read from a provider's answer. */
 export function turnOf(answer: unknown): Turn {
-  const choices = record(answer)?.choices;
+  const root = record(answer);
+  const choices = root?.choices;
   const said = record(record(Array.isArray(choices) ? choices[0] : undefined)?.message);
   if (!said) throw new ChatFailed("the answer holds no message");
   const kept: Record<string, unknown> = {};
   for (const field of KEPT_FIELDS) if (said[field] !== undefined) kept[field] = said[field];
   kept.role = "assistant";
   if (kept.content === undefined) kept.content = null;
-  const usage = record(record(answer)?.usage);
+  const usage = record(root?.usage);
+  const parsedUsage = chatUsage(usage);
+  if (parsedUsage.cost === undefined && typeof root?.cost === "number" && Number.isFinite(root.cost)) {
+    parsedUsage.cost = root.cost;
+  }
+  const requestId = typeof root?.id === "string" && root.id.trim() ? root.id.trim() : undefined;
+  const provider = typeof root?.provider === "string" && root.provider.trim() ? root.provider.trim() : undefined;
   return {
     message: kept,
     text: wordsOf(said.content),
     calls: callsOf(said.tool_calls),
-    usage: chatUsage(usage),
+    usage: parsedUsage,
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(provider !== undefined ? { provider } : {}),
   };
 }
 
@@ -165,8 +211,24 @@ export function pause(ms: number, signal: AbortSignal | undefined): Promise<void
   });
 }
 
-/** Asks one turn over HTTP; `fetchImpl` stands in for `fetch` in tests. */
-export function httpTurns(fetchImpl: typeof fetch = fetch): AskTurn {
+function headerValue(headers: Headers, names: readonly string[]): string | undefined {
+  for (const name of names) {
+    const value = headers.get(name)?.trim();
+    if (value) return value;
+  }
+  return undefined;
+}
+
+function notifyAttempt(onAttempt: ((attempt: ChatAttempt) => void) | undefined, record: ChatAttempt): void {
+  try {
+    onAttempt?.(record);
+  } catch {
+    // Telemetry observers are best-effort and must not alter turn results or retries.
+  }
+}
+
+/** Asks one turn over HTTP; `fetchImpl` stands in for `fetch` in tests and `onAttempt` observes each HTTP attempt. */
+export function httpTurns(fetchImpl: typeof fetch = fetch, onAttempt?: (attempt: ChatAttempt) => void): AskTurn {
   return async (model, messages, tools, signal) => {
     const baseUrl = (model.baseUrl || process.env[BASE_URL_VARIABLE] || DEFAULT_BASE_URL).replace(/\/+$/, "");
     const apiKey = model.apiKey ?? process.env[API_KEY_VARIABLE];
@@ -192,6 +254,10 @@ export function httpTurns(fetchImpl: typeof fetch = fetch): AskTurn {
     let last = "";
     for (let attempt = 1; attempt <= TURN_ATTEMPTS; attempt++) {
       const timeout = AbortSignal.timeout(TURN_TIMEOUT_MS);
+      const started = Date.now();
+      let status: number | undefined;
+      let headerRequestId: string | undefined;
+      let headerProvider: string | undefined;
       try {
         const response = await fetchImpl(`${baseUrl}/${CHAT_PATH}`, {
           method: "POST",
@@ -199,14 +265,61 @@ export function httpTurns(fetchImpl: typeof fetch = fetch): AskTurn {
           body,
           signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         });
+        status = response.status;
+        headerRequestId = headerValue(response.headers, REQUEST_ID_HEADERS);
+        headerProvider = headerValue(response.headers, PROVIDER_HEADERS);
         const text = await response.text();
-        if (response.ok) return turnOf(JSON.parse(text));
+        const durationMs = Date.now() - started;
+        if (response.ok) {
+          const turn = turnOf(JSON.parse(text));
+          const requestId = turn.requestId ?? headerRequestId;
+          const provider = turn.provider ?? headerProvider;
+          notifyAttempt(onAttempt, {
+            attempt,
+            status,
+            ok: true,
+            durationMs,
+            model: model.model,
+            ...(model.reasoning !== undefined ? { reasoning: model.reasoning } : {}),
+            ...(requestId !== undefined ? { requestId } : {}),
+            ...(provider !== undefined ? { provider } : {}),
+            inputTokens: turn.usage.input,
+            outputTokens: turn.usage.output,
+            ...(turn.usage.cached !== undefined ? { cachedTokens: turn.usage.cached } : {}),
+            ...(turn.usage.cost !== undefined ? { cost: turn.usage.cost } : {}),
+          });
+          return turn;
+        }
         last = `status ${response.status}: ${text.slice(0, REFUSAL_CHARS)}`;
+        notifyAttempt(onAttempt, {
+          attempt,
+          status,
+          ok: false,
+          durationMs,
+          model: model.model,
+          ...(model.reasoning !== undefined ? { reasoning: model.reasoning } : {}),
+          ...(headerRequestId !== undefined ? { requestId: headerRequestId } : {}),
+          ...(headerProvider !== undefined ? { provider: headerProvider } : {}),
+          error: last,
+        });
         if (response.status !== TOO_MANY_REQUESTS && response.status < SERVER_ERROR) break;
       } catch (error) {
+        const durationMs = Date.now() - started;
+        const message = error instanceof Error ? error.message : String(error);
+        notifyAttempt(onAttempt, {
+          attempt,
+          status,
+          ok: false,
+          durationMs,
+          model: model.model,
+          ...(model.reasoning !== undefined ? { reasoning: model.reasoning } : {}),
+          ...(headerRequestId !== undefined ? { requestId: headerRequestId } : {}),
+          ...(headerProvider !== undefined ? { provider: headerProvider } : {}),
+          error: message,
+        });
         if (signal?.aborted) throw error;
         if (error instanceof ChatFailed) throw error;
-        last = error instanceof Error ? error.message : String(error);
+        last = message;
       }
       if (attempt < TURN_ATTEMPTS) await pause(RETRY_WAIT_MS * 2 ** (attempt - 1), signal);
     }
