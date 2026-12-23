@@ -184,7 +184,13 @@ function baseTokens(input: PackInput, fixed: readonly Choice[]): number {
 export function pack(input: PackInput): Packing {
   const fixed = fixedOptions(input.steps, input.texts);
   const groups = viewportGroups(input, fixed);
-  if (groups.length <= 1) return { kind: "one", packed: packWhole(input, fixed, undefined, { kind: "whole" }) };
+  if (groups.length <= 1) {
+    const packed = packWhole(input, fixed, undefined, { kind: "whole" });
+    if (packed.tokens <= input.budget) return { kind: "one", packed };
+    // The lines added up under the budget while the whole request is over it (their indent and the
+    // JSON around each piece are counted once more): fall through to the groups, which halve it -
+    // and throw TooBig only when one line alone does not fit.
+  }
   const fitted: number[][] = [];
   for (const lines of groups) splitToFit(input, fixed, lines, fitted);
   const of = fitted.length;
