@@ -72,6 +72,8 @@ export async function launchChrome(options: LaunchOptions = {}): Promise<LocalCh
       `--user-data-dir=${profile}`,
       "--no-first-run",
       "--no-default-browser-check",
+      // Keep the temporary profile off the macOS login keychain so runs under a clean HOME never prompt.
+      "--use-mock-keychain",
       `--window-size=${WINDOW_SIZE}`,
       ...(options.headless ? ["--headless=new"] : []),
       ...(options.args ?? []),
